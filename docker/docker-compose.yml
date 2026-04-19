@@ -1,0 +1,130 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: sim-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: turfai
+      POSTGRES_PASSWORD: turfai123@!
+      POSTGRES_DB: crsdms_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U turfai -d crsdms_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: sim-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - ./data/redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    container_name: sim-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # Web console — http://localhost:9001
+    volumes:
+      - ./data/minio:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # One-shot init: create the default bucket once MinIO is healthy. Idempotent.
+  mc-init:
+    image: minio/mc:latest
+    container_name: sim-mc-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      BUCKET_NAME: ${S3_BUCKET_NAME:-debris-monitor-media}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$BUCKET_NAME"
+        mc anonymous set none "local/$$BUCKET_NAME"
+        echo "bucket ready: $$BUCKET_NAME"
+
+  api:
+    build:
+      context: ../../crsdms_be
+      dockerfile: Dockerfile
+    container_name: sim-api
+    restart: unless-stopped
+    ports:
+      - "7672:7672"
+    environment:
+      NODE_ENV: production
+      PORT: 7672
+      API_PREFIX: api/v1
+      CORS_ORIGIN: "*"
+      DATABASE_URL: postgresql://turfai:turfai123@!@postgres:5432/crsdms_db
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      JWT_SECRET: ${JWT_SECRET:-dms-dev-secret-change-in-production-2026}
+      JWT_ACCESS_EXPIRY: 15m
+      JWT_REFRESH_EXPIRY: 7d
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      S3_BUCKET_NAME: ${S3_BUCKET_NAME:-debris-monitor-media}
+      S3_PRESIGN_EXPIRY: 900
+      # These two are consumed once the backend adds an S3-based StorageService;
+      # harmless today because the current local-storage impl ignores them.
+      S3_ENDPOINT: http://minio:9000
+      S3_FORCE_PATH_STYLE: "true"
+    volumes:
+      - ./data/uploads:/app/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  # On-demand sync simulator. Hidden behind the `cli` profile so a plain
+  # `docker compose up` does NOT start it — invoke with:
+  #   docker compose run --rm simulator baseline --devices 20 --tickets 10
+  simulator:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: crsdms-sync-simulator
+    container_name: sim-runner
+    profiles: ["cli"]
+    environment:
+      SIM_BASE_URL: http://api:7672
+      SIM_API_PREFIX: /api/v1
+      SIM_EMAIL: ${SIM_EMAIL:-loadmonitor@dms.dev}
+      SIM_PASSWORD: ${SIM_PASSWORD:-Demo123!}
+      SIM_PROJECT_ID: ${SIM_PROJECT_ID:-}
+      SIM_HTTP_TIMEOUT: ${SIM_HTTP_TIMEOUT:-30}
+    depends_on:
+      - api
